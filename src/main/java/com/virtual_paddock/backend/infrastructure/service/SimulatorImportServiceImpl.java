@@ -15,6 +15,7 @@ import com.virtual_paddock.backend.utils.exeption.ErrorMessages;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.util.HashSet;
@@ -36,6 +37,7 @@ public class SimulatorImportServiceImpl implements ISimulatorImportService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public RaceResultBulkRequest parseSimulatorFile(MultipartFile file, UUID raceEventId) {
         RaceEvent raceEvent = find(raceEventId);
 
