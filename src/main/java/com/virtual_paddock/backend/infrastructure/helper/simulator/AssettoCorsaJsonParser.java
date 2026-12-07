@@ -73,7 +73,9 @@ public class AssettoCorsaJsonParser implements ISimulatorLogParser {
             String status = finishedNormally ? "FINISHED" : "DNF";
             String formattedTotalTime = (finishedNormally && totalTimeMs > 0) ? LapTimeHelper.formatMillis(totalTimeMs) : null;
 
-            Driver matchedDriver = DriverMatchingHelper.matchDriver(driverName, driverGuid, carId >= 0 ? String.valueOf(carId) : null, allDrivers);
+            // En Assetto Corsa 1 JSON, CarId es el índice del slot en el servidor, NO el dorsal del piloto.
+            // Pasarlo como carNumber provocaba falsos positivos con dorsales de otros pilotos.
+            Driver matchedDriver = DriverMatchingHelper.matchDriver(driverName, driverGuid, null, driverGuid, allDrivers);
             UUID resolvedDriverId = matchedDriver != null ? matchedDriver.getId() : null;
             String resolvedName = matchedDriver != null ? matchedDriver.getName() : (!driverName.isEmpty() ? driverName : "Piloto #" + (carId >= 0 ? carId : order));
             String resolvedCarNumber = carId >= 0 ? String.valueOf(carId) : (matchedDriver != null ? matchedDriver.getCarNumber() : "");

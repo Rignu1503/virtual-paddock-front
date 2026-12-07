@@ -13,10 +13,13 @@ import com.virtual_paddock.backend.infrastructure.helper.simulator.LapTimeHelper
 import com.virtual_paddock.backend.utils.exeption.BadRequestException;
 import com.virtual_paddock.backend.utils.exeption.ErrorMessages;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -37,7 +40,7 @@ public class SimulatorImportServiceImpl implements ISimulatorImportService {
         RaceEvent raceEvent = find(raceEventId);
 
         String filename = file.getOriginalFilename() != null ? file.getOriginalFilename().toLowerCase() : "";
-        List<Driver> allDrivers = driverRepository.findAll();
+        List<Driver> allDrivers = resolveScopedDrivers(raceEvent);
 
         List<RaceResultBulkItemRequest> items;
 
@@ -56,9 +59,47 @@ public class SimulatorImportServiceImpl implements ISimulatorImportService {
         }
 
         LapTimeHelper.resolveFastestLap(items);
+        deduplicateMatchedDrivers(items);
 
         return RaceResultBulkRequest.builder()
                 .results(items)
                 .build();
+    }
+
+    /**
+     * Evita que un mismo piloto (driverId) quede asignado a dos filas distintas del mismo log.
+     * Si ocurre un emparejamiento duplicado, la fila duplicada queda sin emparejar (driverId = null)
+     * para que el administrador pueda revisarla en la vista previa.
+     */
+    private void deduplicateMatchedDrivers(List<RaceResultBulkItemRequest> items) {
+        Set<UUID> seenDriverIds = new HashSet<>();
+        for (RaceResultBulkItemRequest item : items) {
+            UUID driverId = item.getDriverId();
+            if (driverId != null) {
+                if (!seenDriverIds.add(driverId)) {
+                    item.setDriverId(null);
+                }
+            }
+        }
+    }
+
+    private List<Driver> resolveScopedDrivers(RaceEvent raceEvent) {
+        if (raceEvent != null && raceEvent.getSeason() != null) {
+            List<Driver> seasonDrivers = driverRepository.findByFilter(
+                    null, null, raceEvent.getSeason().getId(), null, Pageable.unpaged()
+            ).getContent();
+            if (!seasonDrivers.isEmpty()) {
+                return seasonDrivers;
+            }
+            if (raceEvent.getSeason().getChampionship() != null) {
+                List<Driver> champDrivers = driverRepository.findByFilter(
+                        null, raceEvent.getSeason().getChampionship().getId(), null, null, Pageable.unpaged()
+                ).getContent();
+                if (!champDrivers.isEmpty()) {
+                    return champDrivers;
+                }
+            }
+        }
+        return driverRepository.findAll();
     }
 }
