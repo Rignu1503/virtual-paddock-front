@@ -50,6 +50,12 @@ public class RaceResultBulkItemRequest {
     private Integer penaltiesSeconds = 0;
 
     /**
+     * Si es true, totalTime ya incluye penaltiesSeconds y no debe volver a sumarse.
+     */
+    @Builder.Default
+    private Boolean penaltiesAlreadyIncludedInTime = false;
+
+    /**
      * Indica si este piloto marcó la vuelta rápida de la carrera / categoría.
      */
     @Builder.Default

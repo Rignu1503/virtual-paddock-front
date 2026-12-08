@@ -62,7 +62,9 @@ public class RaceCalculationService {
                 rawTimeMs = (long) order * 60000L; // 1 min por cada posición
             }
 
-            Long finalTimeMs = rawTimeMs + (penaltySec * 1000L);
+            Long finalTimeMs = Boolean.TRUE.equals(item.getPenaltiesAlreadyIncludedInTime())
+                    ? rawTimeMs
+                    : rawTimeMs + (penaltySec * 1000L);
             String finalTimeFormatted = simulatedTime ? null : formatMillisToTime(finalTimeMs);
 
             processedItems.add(new ProcessedItem(

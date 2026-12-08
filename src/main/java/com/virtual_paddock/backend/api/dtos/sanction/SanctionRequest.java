@@ -32,4 +32,10 @@ public class SanctionRequest {
 
     @NotNull(message = "El ID del piloto es obligatorio")
     private UUID driverId;
+
+    /**
+     * Si es false, solo registra la sanción sin modificar nuevamente race_results
+     * (útil cuando el cliente ya actualizó los tiempos/posiciones de carrera).
+     */
+    private Boolean syncToRaceResult;
 }

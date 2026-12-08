@@ -166,6 +166,7 @@ public class RaceResultServiceImpl implements IRaceResultService {
                         .totalTime(r.getTotalTime())
                         .bestLapTime(r.getBestLapTime())
                         .penaltiesSeconds(r.getPenaltiesSeconds() != null ? r.getPenaltiesSeconds() : 0)
+                        .penaltiesAlreadyIncludedInTime(true)
                         .fastestLap(Boolean.TRUE.equals(r.getFastestLap()))
                         .finishOrder(r.getPosition())
                         .lapsCompleted(r.getLapsCompleted())
