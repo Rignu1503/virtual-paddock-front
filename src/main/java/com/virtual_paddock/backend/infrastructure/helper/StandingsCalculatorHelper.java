@@ -25,7 +25,8 @@ public class StandingsCalculatorHelper {
             return Collections.emptyList();
         }
 
-        List<DriverStandingResponse> standings = computeDriverStandingsRaw(raceEvents, category);
+        List<RaceEvent> uniqueEvents = deduplicateEvents(raceEvents);
+        List<DriverStandingResponse> standings = computeDriverStandingsRaw(uniqueEvents, category);
         if (standings.isEmpty()) {
             return Collections.emptyList();
         }
@@ -43,7 +44,7 @@ public class StandingsCalculatorHelper {
         }
 
         // 2. Calcular prevPosition excluyendo el último evento completado
-        List<RaceEvent> completedEvents = raceEvents.stream()
+        List<RaceEvent> completedEvents = uniqueEvents.stream()
                 .filter(re -> re.getRaceResults() != null && !re.getRaceResults().isEmpty())
                 .sorted(Comparator.comparing(
                         (RaceEvent re) -> re.getDate() != null ? re.getDate() : Instant.EPOCH
@@ -81,17 +82,23 @@ public class StandingsCalculatorHelper {
             return Collections.emptyList();
         }
 
-        // 1. Extraer resultados de carrera filtrados por categoría opcional
-        List<RaceResult> allResults = raceEvents.stream()
+        List<RaceEvent> uniqueEvents = deduplicateEvents(raceEvents);
+
+        // 1. Extraer resultados de carrera filtrados por categoría opcional (deduplicados por ID)
+        Set<UUID> seenResultIds = new HashSet<>();
+        List<RaceResult> allResults = uniqueEvents.stream()
                 .filter(re -> re.getRaceResults() != null)
                 .flatMap(re -> re.getRaceResults().stream())
+                .filter(rr -> rr.getId() == null || seenResultIds.add(rr.getId()))
                 .filter(rr -> category == null || category.trim().isEmpty() || category.equalsIgnoreCase(rr.getCategory()))
                 .toList();
 
-        // 2. Extraer sanciones con deducción de puntos
-        List<Sanction> allSanctions = raceEvents.stream()
+        // 2. Extraer sanciones con deducción de puntos (deduplicadas por ID)
+        Set<UUID> seenSanctionIds = new HashSet<>();
+        List<Sanction> allSanctions = uniqueEvents.stream()
                 .filter(re -> re.getSanctions() != null)
                 .flatMap(re -> re.getSanctions().stream())
+                .filter(s -> s.getId() == null || seenSanctionIds.add(s.getId()))
                 .filter(s -> s.getPointsDeduction() != null && s.getPointsDeduction() > 0 && s.getDriver() != null)
                 .toList();
 
@@ -209,7 +216,7 @@ public class StandingsCalculatorHelper {
 
         // 2. Calcular prevPosition excluyendo el último evento completado
         if (raceEvents != null && !raceEvents.isEmpty()) {
-            List<RaceEvent> completedEvents = raceEvents.stream()
+            List<RaceEvent> completedEvents = deduplicateEvents(raceEvents).stream()
                     .filter(re -> re.getRaceResults() != null && !re.getRaceResults().isEmpty())
                     .sorted(Comparator.comparing(
                             (RaceEvent re) -> re.getDate() != null ? re.getDate() : Instant.EPOCH
@@ -288,5 +295,20 @@ public class StandingsCalculatorHelper {
         }
 
         return teamStandings;
+    }
+
+    private List<RaceEvent> deduplicateEvents(List<RaceEvent> raceEvents) {
+        if (raceEvents == null || raceEvents.size() <= 1) {
+            return raceEvents != null ? raceEvents : Collections.emptyList();
+        }
+        Set<UUID> seenIds = new HashSet<>();
+        List<RaceEvent> unique = new ArrayList<>(raceEvents.size());
+        for (RaceEvent re : raceEvents) {
+            if (re == null) continue;
+            if (re.getId() == null || seenIds.add(re.getId())) {
+                unique.add(re);
+            }
+        }
+        return unique;
     }
 }
