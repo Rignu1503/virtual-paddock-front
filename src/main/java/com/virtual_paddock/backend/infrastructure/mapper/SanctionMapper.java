@@ -12,6 +12,8 @@ public interface SanctionMapper {
     @Mapping(target = "driverName", source = "driver.name")
     SanctionResponse toResponse(Sanction sanction);
 
+    @Mapping(target = "raceEventId", source = "raceEvent.id")
+    @Mapping(target = "driverId", source = "driver.id")
     @Mapping(target = "driverName", source = "driver.name")
     SanctionBasicResponse toBasicResponse(Sanction sanction);
 

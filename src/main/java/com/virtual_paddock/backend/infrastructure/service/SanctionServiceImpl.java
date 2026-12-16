@@ -65,23 +65,36 @@ public class SanctionServiceImpl implements ISanctionService {
         }
         if (sanction.getDetail() != null) {
             String detailUpper = sanction.getDetail().toUpperCase();
-            if (detailUpper.contains("DSQ") || detailUpper.contains("DESCALIF") || detailUpper.contains("DISQUALIF")) {
+            if (detailUpper.contains("DSQ") || detailUpper.contains("DESCALIF") || detailUpper.contains("DISQUALIF")
+                    || detailUpper.matches(".*\\bDQ\\b.*")) {
                 return true;
             }
         }
         return false;
     }
 
-    private void applyPenaltyDeltaToRaceResult(UUID raceEventId, UUID driverId, int deltaSeconds, boolean isDsq) {
-        if (isDsq) {
-            raceResultRepository.findByRaceEventIdAndDriverId(raceEventId, driverId).ifPresent(rr -> {
-                rr.setStatus("DQ");
-                rr.setPoints(0);
-                raceResultRepository.save(rr);
-                raceResultService.recalculateEventStandings(raceEventId);
-            });
-        } else if (deltaSeconds != 0) {
-            raceResultRepository.findByRaceEventIdAndDriverId(raceEventId, driverId).ifPresent(rr -> {
+    private boolean hasOtherActiveDisqualification(UUID raceEventId, UUID driverId, UUID excludedSanctionId) {
+        return sanctionRepository.findByRaceEventIdAndDriverId(raceEventId, driverId).stream()
+                .filter(s -> excludedSanctionId == null || !excludedSanctionId.equals(s.getId()))
+                .anyMatch(s -> s.getStatus() == SanctionStatus.APLICADO && isDisqualification(s));
+    }
+
+    private void syncRaceResultOnSanctionChange(
+            UUID raceEventId,
+            UUID driverId,
+            int deltaSeconds,
+            boolean wasDsq,
+            boolean nowDsq,
+            UUID excludedSanctionId
+    ) {
+        if (!nowDsq && !wasDsq && deltaSeconds == 0) {
+            return;
+        }
+
+        raceResultRepository.findByRaceEventIdAndDriverId(raceEventId, driverId).ifPresent(rr -> {
+            boolean changed = false;
+
+            if (deltaSeconds != 0) {
                 int currentPenalties = rr.getPenaltiesSeconds() != null ? rr.getPenaltiesSeconds() : 0;
                 int updatedPenalties = Math.max(0, currentPenalties + deltaSeconds);
                 int appliedDelta = updatedPenalties - currentPenalties;
@@ -97,11 +110,24 @@ public class SanctionServiceImpl implements ISanctionService {
                         }
                     }
                 }
+                changed = true;
+            }
 
+            if (nowDsq) {
+                rr.setStatus("DQ");
+                rr.setPoints(0);
+                changed = true;
+            } else if (wasDsq && !hasOtherActiveDisqualification(raceEventId, driverId, excludedSanctionId)) {
+                boolean hasTime = rr.getTotalTime() != null && !rr.getTotalTime().trim().isEmpty();
+                rr.setStatus(hasTime ? "FINISHED" : "DNF");
+                changed = true;
+            }
+
+            if (changed) {
                 raceResultRepository.save(rr);
                 raceResultService.recalculateEventStandings(raceEventId);
-            });
-        }
+            }
+        });
     }
 
     @Override
@@ -119,8 +145,9 @@ public class SanctionServiceImpl implements ISanctionService {
         Sanction saved = sanctionRepository.save(sanction);
 
         if (!Boolean.FALSE.equals(request.getSyncToRaceResult()) && saved.getStatus() == SanctionStatus.APLICADO) {
-            int sec = saved.getPenaltySeconds() != null ? saved.getPenaltySeconds() : 0;
-            applyPenaltyDeltaToRaceResult(raceEvent.getId(), driver.getId(), sec, isDisqualification(saved));
+            boolean nowDsq = isDisqualification(saved);
+            int sec = (!nowDsq && saved.getPenaltySeconds() != null) ? saved.getPenaltySeconds() : 0;
+            syncRaceResultOnSanctionChange(raceEvent.getId(), driver.getId(), sec, false, nowDsq, null);
         }
 
         return sanctionMapper.toResponse(saved);
@@ -173,12 +200,14 @@ public class SanctionServiceImpl implements ISanctionService {
                 ? updated.getPenaltySeconds() : 0;
         int deltaSeconds = newApplied - oldApplied;
 
-        if (nowDsq || deltaSeconds != 0) {
-            applyPenaltyDeltaToRaceResult(
+        if (wasDsq != nowDsq || deltaSeconds != 0) {
+            syncRaceResultOnSanctionChange(
                     updated.getRaceEvent().getId(),
                     updated.getDriver().getId(),
                     deltaSeconds,
-                    nowDsq
+                    wasDsq,
+                    nowDsq,
+                    updated.getId()
             );
         }
 
@@ -191,15 +220,16 @@ public class SanctionServiceImpl implements ISanctionService {
         Sanction sanction = find(id);
         verifyOwnership(sanction.getRaceEvent());
 
-        boolean wasApplied = sanction.getStatus() == SanctionStatus.APLICADO && !isDisqualification(sanction);
-        int appliedSeconds = (wasApplied && sanction.getPenaltySeconds() != null) ? sanction.getPenaltySeconds() : 0;
+        boolean wasDsq = sanction.getStatus() == SanctionStatus.APLICADO && isDisqualification(sanction);
+        boolean wasAppliedTime = sanction.getStatus() == SanctionStatus.APLICADO && !wasDsq;
+        int appliedSeconds = (wasAppliedTime && sanction.getPenaltySeconds() != null) ? sanction.getPenaltySeconds() : 0;
         UUID raceEventId = sanction.getRaceEvent() != null ? sanction.getRaceEvent().getId() : null;
         UUID driverId = sanction.getDriver() != null ? sanction.getDriver().getId() : null;
 
         sanctionRepository.delete(sanction);
 
-        if (appliedSeconds > 0 && raceEventId != null && driverId != null) {
-            applyPenaltyDeltaToRaceResult(raceEventId, driverId, -appliedSeconds, false);
+        if ((wasDsq || appliedSeconds > 0) && raceEventId != null && driverId != null) {
+            syncRaceResultOnSanctionChange(raceEventId, driverId, -appliedSeconds, wasDsq, false, id);
         }
     }
 }

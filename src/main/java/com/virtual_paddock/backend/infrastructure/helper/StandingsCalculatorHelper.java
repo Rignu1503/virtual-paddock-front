@@ -7,6 +7,7 @@ import com.virtual_paddock.backend.domain.entities.RaceEvent;
 import com.virtual_paddock.backend.domain.entities.RaceResult;
 import com.virtual_paddock.backend.domain.entities.Sanction;
 import com.virtual_paddock.backend.domain.entities.Team;
+import com.virtual_paddock.backend.utils.enums.SanctionStatus;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
@@ -93,12 +94,13 @@ public class StandingsCalculatorHelper {
                 .filter(rr -> category == null || category.trim().isEmpty() || category.equalsIgnoreCase(rr.getCategory()))
                 .toList();
 
-        // 2. Extraer sanciones con deducción de puntos (deduplicadas por ID)
+        // 2. Extraer sanciones APLICADAS con deducción de puntos (deduplicadas por ID)
         Set<UUID> seenSanctionIds = new HashSet<>();
         List<Sanction> allSanctions = uniqueEvents.stream()
                 .filter(re -> re.getSanctions() != null)
                 .flatMap(re -> re.getSanctions().stream())
                 .filter(s -> s.getId() == null || seenSanctionIds.add(s.getId()))
+                .filter(s -> s.getStatus() == null || s.getStatus() == SanctionStatus.APLICADO)
                 .filter(s -> s.getPointsDeduction() != null && s.getPointsDeduction() > 0 && s.getDriver() != null)
                 .toList();
 
@@ -121,21 +123,24 @@ public class StandingsCalculatorHelper {
             List<RaceResult> driverResults = entry.getValue();
 
             int totalRacePoints = driverResults.stream()
-                    .mapToInt(r -> r.getPoints() != null ? r.getPoints() : 0)
+                    .mapToInt(r -> isDisqualifiedOrNonScoring(r.getStatus()) ? 0 : (r.getPoints() != null ? r.getPoints() : 0))
                     .sum();
 
             int deduction = pointsDeductionsByDriver.getOrDefault(driver.getId(), 0);
             int finalPoints = Math.max(0, totalRacePoints - deduction);
 
             int wins = (int) driverResults.stream()
+                    .filter(r -> !isDisqualifiedOrNonScoring(r.getStatus()))
                     .filter(r -> r.getPosition() != null && r.getPosition() == 1)
                     .count();
 
             int podiums = (int) driverResults.stream()
+                    .filter(r -> !isDisqualifiedOrNonScoring(r.getStatus()))
                     .filter(r -> r.getPosition() != null && r.getPosition() >= 1 && r.getPosition() <= 3)
                     .count();
 
             int fastestLaps = (int) driverResults.stream()
+                    .filter(r -> !isDisqualified(r.getStatus()))
                     .filter(r -> Boolean.TRUE.equals(r.getFastestLap()))
                     .count();
 
@@ -154,6 +159,7 @@ public class StandingsCalculatorHelper {
                     .teamId(team != null ? team.getId() : null)
                     .teamName(team != null ? team.getName() : "Privado / Sin Equipo")
                     .points(finalPoints)
+                    .penaltyPoints(deduction)
                     .wins(wins)
                     .podiums(podiums)
                     .fastestLaps(fastestLaps)
@@ -268,6 +274,9 @@ public class StandingsCalculatorHelper {
             DriverStandingResponse first = teamDrivers.get(0);
 
             int combinedPoints = teamDrivers.stream().mapToInt(DriverStandingResponse::getPoints).sum();
+            int combinedPenaltyPoints = teamDrivers.stream()
+                    .mapToInt(ds -> ds.getPenaltyPoints() != null ? ds.getPenaltyPoints() : 0)
+                    .sum();
             int combinedWins = teamDrivers.stream().mapToInt(DriverStandingResponse::getWins).sum();
             int combinedPodiums = teamDrivers.stream().mapToInt(DriverStandingResponse::getPodiums).sum();
             int maxRaces = teamDrivers.stream().mapToInt(DriverStandingResponse::getRacesCount).max().orElse(0);
@@ -278,6 +287,7 @@ public class StandingsCalculatorHelper {
                     .carModel(first.getCarModel())
                     .category(first.getCategory())
                     .points(combinedPoints)
+                    .penaltyPoints(combinedPenaltyPoints)
                     .wins(combinedWins)
                     .podiums(combinedPodiums)
                     .racesCount(maxRaces)
@@ -295,6 +305,24 @@ public class StandingsCalculatorHelper {
         }
 
         return teamStandings;
+    }
+
+    private boolean isDisqualified(String status) {
+        if (status == null) return false;
+        String upper = status.trim().toUpperCase(Locale.ROOT);
+        return upper.equals("DQ") || upper.equals("DSQ") || upper.contains("DESCALIF") || upper.contains("DISQUALIF");
+    }
+
+    private boolean isDisqualifiedOrNonScoring(String status) {
+        if (status == null) return false;
+        String upper = status.trim().toUpperCase(Locale.ROOT);
+        return isDisqualified(upper)
+                || upper.equals("DNF")
+                || upper.equals("DNS")
+                || upper.equals("RET")
+                || upper.equals("NC")
+                || upper.contains("ABANDON")
+                || upper.contains("RETIRED");
     }
 
     private List<RaceEvent> deduplicateEvents(List<RaceEvent> raceEvents) {

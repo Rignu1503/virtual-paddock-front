@@ -371,6 +371,58 @@ class StandingsServiceImplTest {
     }
 
     @Test
+    void getDriverAndTeamStandings_onlyDeductsAppliedSanctionsAndExposesPenaltyPoints() {
+        RaceResult result1 = RaceResult.builder()
+                .id(UUID.randomUUID())
+                .driver(driver1)
+                .position(1)
+                .points(25)
+                .status("FINISHED")
+                .category("PRO")
+                .raceEvent(raceEvent)
+                .build();
+        RaceResult result2 = RaceResult.builder()
+                .id(UUID.randomUUID())
+                .driver(driver2)
+                .position(2)
+                .points(18)
+                .status("FINISHED")
+                .category("PRO")
+                .raceEvent(raceEvent)
+                .build();
+
+        Sanction appliedSanction = Sanction.builder()
+                .id(UUID.randomUUID())
+                .driver(driver1)
+                .raceEvent(raceEvent)
+                .status(com.virtual_paddock.backend.utils.enums.SanctionStatus.APLICADO)
+                .pointsDeduction(5)
+                .build();
+        Sanction pendingSanction = Sanction.builder()
+                .id(UUID.randomUUID())
+                .driver(driver1)
+                .raceEvent(raceEvent)
+                .status(com.virtual_paddock.backend.utils.enums.SanctionStatus.PENDIENTE)
+                .pointsDeduction(10)
+                .build();
+
+        raceEvent.setRaceResults(List.of(result1, result2));
+        raceEvent.setSanctions(Set.of(appliedSanction, pendingSanction));
+
+        when(seasonRepository.findById(seasonId)).thenReturn(Optional.of(season));
+        when(raceEventRepository.findWithDetailsBySeasonId(seasonId)).thenReturn(List.of(raceEvent));
+
+        List<DriverStandingResponse> driverStandings = standingsService.getDriverStandings(seasonId, null);
+        assertEquals(20, driverStandings.get(0).getPoints());
+        assertEquals(5, driverStandings.get(0).getPenaltyPoints());
+
+        List<TeamStandingResponse> teamStandings = standingsService.getTeamStandings(seasonId, null);
+        assertEquals(1, teamStandings.size());
+        assertEquals(38, teamStandings.get(0).getPoints()); // (25 - 5) + 18 = 38
+        assertEquals(5, teamStandings.get(0).getPenaltyPoints());
+    }
+
+    @Test
     void getDriverStandings_seasonNotFound_throwsException() {
         UUID unknownId = UUID.randomUUID();
         when(seasonRepository.findById(unknownId)).thenReturn(Optional.empty());

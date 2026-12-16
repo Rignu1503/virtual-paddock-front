@@ -5,6 +5,8 @@ import com.virtual_paddock.backend.utils.enums.IncidentPenaltyType;
 import jakarta.validation.constraints.NotNull;
 import lombok.*;
 
+import java.util.UUID;
+
 @Getter
 @Setter
 @NoArgsConstructor
@@ -26,4 +28,8 @@ public class IncidentClaimReviewRequest {
     private Integer pointsDeduction;
 
     private String penaltyDetail;
+
+    private UUID reportedDriverId;
+
+    private String reportedDriverName;
 }

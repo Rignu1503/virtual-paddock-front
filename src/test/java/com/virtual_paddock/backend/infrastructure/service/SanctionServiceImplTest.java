@@ -232,4 +232,34 @@ class SanctionServiceImplTest {
         verify(raceResultRepository).save(raceResult);
         verify(raceResultService).recalculateEventStandings(raceEventId);
     }
+
+    @Test
+    void delete_whenDisqualification_restoresStatusAndRecalculates() {
+        UUID sanctionId = UUID.randomUUID();
+        Sanction existingSanction = Sanction.builder()
+                .id(sanctionId)
+                .raceEvent(raceEvent)
+                .driver(driver)
+                .type(SanctionType.CONDUCTA)
+                .severity(SanctionSeverity.DESCALIFICACION)
+                .status(SanctionStatus.APLICADO)
+                .penaltySeconds(0)
+                .detail("[DESCALIFICADO (DSQ)]")
+                .build();
+
+        raceResult.setStatus("DQ");
+        raceResult.setTotalTime("45:12.345");
+        raceResult.setPoints(0);
+
+        when(sanctionRepository.findById(sanctionId)).thenReturn(Optional.of(existingSanction));
+        when(raceResultRepository.findByRaceEventIdAndDriverId(raceEventId, driverId)).thenReturn(Optional.of(raceResult));
+        when(sanctionRepository.findByRaceEventIdAndDriverId(raceEventId, driverId)).thenReturn(java.util.List.of(existingSanction));
+
+        sanctionService.delete(sanctionId);
+
+        assertEquals("FINISHED", raceResult.getStatus());
+        verify(sanctionRepository).delete(existingSanction);
+        verify(raceResultRepository).save(raceResult);
+        verify(raceResultService).recalculateEventStandings(raceEventId);
+    }
 }

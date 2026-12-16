@@ -22,7 +22,8 @@ public class DriverStandingResponse {
     private String category;           // Categoría ("GT3", "LMP2", etc.)
     private UUID teamId;
     private String teamName;
-    private Integer points;            // Puntos acumulados en la temporada
+    private Integer points;            // Puntos acumulados en la temporada (ya con deducciones aplicadas)
+    private Integer penaltyPoints;     // Total de puntos descontados por sanciones APLICADO en la temporada
     private Integer wins;              // Victorias (P1)
     private Integer podiums;           // Podios (P1 a P3)
     private Integer fastestLaps;       // Vueltas rápidas marcadas

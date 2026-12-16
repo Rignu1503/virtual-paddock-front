@@ -9,6 +9,8 @@ import java.util.UUID;
 @Getter @Setter @NoArgsConstructor @AllArgsConstructor @Builder
 public class SanctionBasicResponse {
     private UUID id;
+    private UUID raceEventId;
+    private UUID driverId;
     private SanctionType type;
     private SanctionSeverity severity;
     private com.virtual_paddock.backend.utils.enums.SanctionStatus status;

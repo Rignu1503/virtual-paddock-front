@@ -20,6 +20,40 @@ public class RaceCalculationService {
     private static final List<Integer> DEFAULT_SPRINT_POINTS = List.of(8, 7, 6, 5, 4, 3, 2, 1);
 
     /**
+     * Normaliza el estado de carrera a los valores canónicos: FINISHED, DNF, DNS, DQ.
+     */
+    private String normalizeStatus(String rawStatus, boolean simulatedTime) {
+        if (rawStatus == null || rawStatus.trim().isEmpty()) {
+            return simulatedTime ? "DNF" : "FINISHED";
+        }
+        String upper = rawStatus.trim().toUpperCase(Locale.ROOT);
+        if (upper.equals("DQ") || upper.equals("DSQ") || upper.contains("DESCALIF") || upper.contains("DISQUALIF")) {
+            return "DQ";
+        }
+        if (upper.equals("DNS") || upper.contains("NO_SHOW")) {
+            return "DNS";
+        }
+        if (upper.equals("DNF") || upper.equals("RET") || upper.equals("NC")
+                || upper.contains("ABANDON") || upper.contains("RETIRED") || upper.equals("NOT_CLASSIFIED")) {
+            return "DNF";
+        }
+        return "FINISHED";
+    }
+
+    /**
+     * Jerarquía oficial FIA: FINISHED (0) < DNF (1) < DNS (2) < DQ (3).
+     */
+    private int statusPriority(String normalizedStatus) {
+        return switch (normalizedStatus) {
+            case "FINISHED" -> 0;
+            case "DNF" -> 1;
+            case "DNS" -> 2;
+            case "DQ" -> 3;
+            default -> 0;
+        };
+    }
+
+    /**
      * Procesa y calcula las posiciones (multiclase y general), aplica penalizaciones de tiempo y asigna puntos.
      */
     public List<RaceResult> calculateRaceResults(
@@ -79,18 +113,37 @@ public class RaceCalculationService {
             ));
         }
 
-        // 1. Pilotos con tiempos reales (completaron carrera) van primero.
-        // 2. Entre pilotos con tiempos reales, el que completó más vueltas va primero.
-        // 3. Con igual cantidad de vueltas, se ordena por tiempo final corregido (menor a mayor).
-        // 4. Pilotos con tiempos simulados (DNF/DQ/Manual) van después, ordenados por finishOrder.
+        // Jerarquía oficial FIA:
+        // 1. FINISHED > DNF > DNS > DQ (descalificados siempre al fondo absoluto).
+        // 2. Entre FINISHED: más vueltas primero; luego menor tiempo final (con penalizaciones).
+        // 3. Entre DNF: más vueltas completadas primero; luego finishOrder.
+        // 4. Entre DNS / DQ: por finishOrder original.
         Comparator<ProcessedItem> itemComparator = (a, b) -> {
-            // 1. Priorizar estado (FINISHED > DNF/DQ)
-            String statusA = a.request().getStatus() != null ? a.request().getStatus() : "FINISHED";
-            String statusB = b.request().getStatus() != null ? b.request().getStatus() : "FINISHED";
-            if (statusA.equals("FINISHED") && !statusB.equals("FINISHED")) return -1;
-            if (!statusA.equals("FINISHED") && statusB.equals("FINISHED")) return 1;
+            String statusA = normalizeStatus(a.request().getStatus(), a.simulatedTime());
+            String statusB = normalizeStatus(b.request().getStatus(), b.simulatedTime());
+            int prioCompare = Integer.compare(statusPriority(statusA), statusPriority(statusB));
+            if (prioCompare != 0) {
+                return prioCompare;
+            }
 
-            // 2. Si ambos son simulados o no tienen tiempo, usar finishOrder
+            if ("DQ".equals(statusA) || "DNS".equals(statusA)) {
+                int orderA = a.request().getFinishOrder() != null ? a.request().getFinishOrder() : 999;
+                int orderB = b.request().getFinishOrder() != null ? b.request().getFinishOrder() : 999;
+                return Integer.compare(orderA, orderB);
+            }
+
+            if ("DNF".equals(statusA)) {
+                Integer lapsA = a.request().getLapsCompleted();
+                Integer lapsB = b.request().getLapsCompleted();
+                if (lapsA != null && lapsB != null && !lapsA.equals(lapsB)) {
+                    return Integer.compare(lapsB, lapsA);
+                }
+                int orderA = a.request().getFinishOrder() != null ? a.request().getFinishOrder() : 999;
+                int orderB = b.request().getFinishOrder() != null ? b.request().getFinishOrder() : 999;
+                return Integer.compare(orderA, orderB);
+            }
+
+            // Ambos FINISHED
             if (a.simulatedTime() && b.simulatedTime()) {
                 int orderA = a.request().getFinishOrder() != null ? a.request().getFinishOrder() : 999;
                 int orderB = b.request().getFinishOrder() != null ? b.request().getFinishOrder() : 999;
@@ -99,17 +152,12 @@ public class RaceCalculationService {
             if (a.simulatedTime() && !b.simulatedTime()) return 1;
             if (!a.simulatedTime() && b.simulatedTime()) return -1;
 
-            // 3. Mayor número de vueltas primero
             Integer lapsA = a.request().getLapsCompleted();
             Integer lapsB = b.request().getLapsCompleted();
             if (lapsA != null && lapsB != null && !lapsA.equals(lapsB)) {
                 return Integer.compare(lapsB, lapsA);
             }
 
-            // 4. Si no hay vueltas, usar el finishOrder como guía principal si la diferencia de tiempo es masiva
-            // Esto evita que un piloto con 1 vuelta (ej 2 min) quede primero frente a uno con 30 vueltas (ej 45 min)
-            // si por alguna razón no se registraron las vueltas. Asumimos que si la diferencia es > 10 minutos,
-            // no están en la misma vuelta y manda el finishOrder.
             long timeDiff = Math.abs(a.finalTimeMs() - b.finalTimeMs());
             if (lapsA == null && lapsB == null && timeDiff > 600000) { // 10 minutos
                 int orderA = a.request().getFinishOrder() != null ? a.request().getFinishOrder() : 999;
@@ -117,7 +165,6 @@ public class RaceCalculationService {
                 return Integer.compare(orderA, orderB);
             }
 
-            // 5. Finalmente, ordenar por tiempo final corregido con penalizaciones
             return Long.compare(a.finalTimeMs(), b.finalTimeMs());
         };
 
@@ -147,12 +194,9 @@ public class RaceCalculationService {
                 ProcessedItem item = categoryItems.get(rank);
                 int categoryPosition = rank + 1;
 
-                String itemStatus = item.request().getStatus();
-                if (itemStatus == null || itemStatus.trim().isEmpty()) {
-                    itemStatus = item.simulatedTime() ? "DNF" : "FINISHED";
-                }
+                String itemStatus = normalizeStatus(item.request().getStatus(), item.simulatedTime());
 
-                // Calcular puntos según la escala del campeonato
+                // Calcular puntos según la escala del campeonato (FIA: DNF, DNS y DQ -> 0 puntos)
                 int earnedPoints = calculateEarnedPoints(rank, pointsScale, fastestLapBonus, poleBonus, item, itemStatus);
 
                 // Calcular Gap respecto al líder (tiempos, +1 LAP, +X LAPS, DNF, DQ)
@@ -203,13 +247,14 @@ public class RaceCalculationService {
             return lapDiff == 1 ? "+1 LAP" : "+" + lapDiff + " LAPS";
         }
 
-        // Si están en la misma vuelta, calcular diferencia exacta en segundos (+X.XXX)
+        // Si están en la misma vuelta, calcular diferencia exacta en segundos (+X.XXXs)
         long diffMs = item.finalTimeMs() - leader.finalTimeMs();
-        return String.format("+%.3f", diffMs / 1000.0);
+        return String.format(Locale.US, "+%.3fs", diffMs / 1000.0);
     }
 
     /**
      * Calcula los puntos obtenidos por el piloto según su puesto y bonificaciones.
+     * Regla FIA: pilotos descalificados (DQ), no largados (DNS) o abandonos (DNF) reciben 0 puntos.
      */
     public int calculateEarnedPoints(
             int rank,
@@ -219,8 +264,8 @@ public class RaceCalculationService {
             ProcessedItem item,
             String itemStatus
     ) {
-        if ("DQ".equalsIgnoreCase(itemStatus) || "DNS".equalsIgnoreCase(itemStatus)) {
-            return 0; // Descalificado o No Largó -> 0 puntos
+        if ("DQ".equalsIgnoreCase(itemStatus) || "DNS".equalsIgnoreCase(itemStatus) || "DNF".equalsIgnoreCase(itemStatus)) {
+            return 0;
         }
 
         int earnedPoints = 0;
@@ -253,13 +298,16 @@ public class RaceCalculationService {
             int earnedPoints,
             String itemStatus
     ) {
+        String resolvedTotalTime = item.finalTimeFormatted() != null
+                ? item.finalTimeFormatted()
+                : item.request().getTotalTime();
         return RaceResult.builder()
                 .raceEvent(raceEvent)
                 .driver(item.driver())
                 .category(category)
                 .position(categoryPosition)
                 .overallPosition(item.getOverallPosition())
-                .totalTime(item.request().getTotalTime())
+                .totalTime(resolvedTotalTime)
                 .finalTime(item.finalTimeFormatted())
                 .bestLapTime(item.request().getBestLapTime())
                 .lapsCompleted(item.request().getLapsCompleted())

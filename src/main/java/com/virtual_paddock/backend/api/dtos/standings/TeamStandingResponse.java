@@ -17,7 +17,8 @@ public class TeamStandingResponse {
     private String teamName;
     private String carModel;
     private String category;
-    private Integer points;            // Puntos combinados de todos los pilotos del equipo
+    private Integer points;            // Puntos combinados de todos los pilotos del equipo (ya con deducciones)
+    private Integer penaltyPoints;     // Total de puntos descontados a los pilotos del equipo
     private Integer wins;              // Victorias combinadas
     private Integer podiums;           // Podios combinados
     private Integer racesCount;        // Carreras disputadas
