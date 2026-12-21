@@ -25,8 +25,7 @@ import java.util.concurrent.TimeUnit;
 @Slf4j
 public class LiveTimingServiceImpl implements ILiveTimingService {
 
-    public static final String DEFAULT_SERVER_ID = "fda-server";
-    public static final String GTWC_SERVER_ID = "fda-gtwc";
+    public static final String DEFAULT_SERVER_ID = "fda-gtwc";
 
     private record ServerConfig(
             String id,
@@ -44,15 +43,6 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final HttpClient httpClient;
-
-    @Value("${application.live-timing.http-url:https://usa2.assettohosting.com:50508/public/live.json}")
-    private String liveTimingHttpUrl = "https://usa2.assettohosting.com:50508/public/live.json";
-
-    @Value("${application.live-timing.ws-url:wss://usa2.assettohosting.com:50508/api/race-control}")
-    private String liveTimingWsUrl = "wss://usa2.assettohosting.com:50508/api/race-control";
-
-    @Value("${application.live-timing.origin:https://usa2.assettohosting.com:50508}")
-    private String liveTimingOrigin = "https://usa2.assettohosting.com:50508";
 
     @Value("${application.live-timing.gtwc-http-url:https://usa6.assettohosting.com:50007/public/live.json}")
     private String gtwcHttpUrl = "https://usa6.assettohosting.com:50007/public/live.json";
@@ -83,17 +73,6 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
         return List.of(
                 new ServerConfig(
                         DEFAULT_SERVER_ID,
-                        "fda'server",
-                        "FDA'Server",
-                        liveTimingHttpUrl,
-                        liveTimingWsUrl,
-                        liveTimingOrigin,
-                        null,
-                        null,
-                        null
-                ),
-                new ServerConfig(
-                        GTWC_SERVER_ID,
                         "FDA GT WORLD CHALLENGE",
                         "FDA GT World Challenge",
                         gtwcHttpUrl,
