@@ -15,28 +15,62 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.time.Duration;
+import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 @Service
 @Slf4j
 public class LiveTimingServiceImpl implements ILiveTimingService {
 
+    public static final String DEFAULT_SERVER_ID = "fda-server";
+    public static final String GTWC_SERVER_ID = "fda-gtwc";
+
+    private record ServerConfig(
+            String id,
+            String name,
+            String label,
+            String httpUrl,
+            String wsUrl,
+            String origin,
+            String joinLink,
+            String apiBaseUrl,
+            String apiToken
+    ) {}
+
+    private record CachedEntry(JsonNode snapshot, long fetchedAt) {}
+
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final HttpClient httpClient;
 
     @Value("${application.live-timing.http-url:https://usa2.assettohosting.com:50508/public/live.json}")
-    private String liveTimingHttpUrl;
+    private String liveTimingHttpUrl = "https://usa2.assettohosting.com:50508/public/live.json";
 
     @Value("${application.live-timing.ws-url:wss://usa2.assettohosting.com:50508/api/race-control}")
-    private String liveTimingWsUrl;
+    private String liveTimingWsUrl = "wss://usa2.assettohosting.com:50508/api/race-control";
 
     @Value("${application.live-timing.origin:https://usa2.assettohosting.com:50508}")
-    private String liveTimingOrigin;
+    private String liveTimingOrigin = "https://usa2.assettohosting.com:50508";
 
-    private volatile JsonNode cachedSnapshot = null;
-    private volatile long lastFetchTime = 0L;
+    @Value("${application.live-timing.gtwc-http-url:https://usa6.assettohosting.com:50007/public/live.json}")
+    private String gtwcHttpUrl = "https://usa6.assettohosting.com:50007/public/live.json";
+
+    @Value("${application.live-timing.gtwc-origin:https://usa6.assettohosting.com:50007}")
+    private String gtwcOrigin = "https://usa6.assettohosting.com:50007";
+
+    @Value("${application.live-timing.gtwc-join-link:https://acstuff.ru/s/q:race/online/join?ip=15.204.142.9&httpPort=28007}")
+    private String gtwcJoinLink = "https://acstuff.ru/s/q:race/online/join?ip=15.204.142.9&httpPort=28007";
+
+    @Value("${application.live-timing.gtwc-api-base-url:https://usa6.assettohosting.com:50007/api/v1}")
+    private String gtwcApiBaseUrl = "https://usa6.assettohosting.com:50007/api/v1";
+
+    @Value("${application.live-timing.gtwc-api-token:}")
+    private String gtwcApiToken = "";
+
+    private final ConcurrentHashMap<String, CachedEntry> cacheByServer = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> locksByServer = new ConcurrentHashMap<>();
     private static final long CACHE_TTL_MS = 2500L;
 
     public LiveTimingServiceImpl() {
@@ -45,62 +79,312 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
                 .build();
     }
 
+    private List<ServerConfig> buildServerConfigs() {
+        return List.of(
+                new ServerConfig(
+                        DEFAULT_SERVER_ID,
+                        "fda'server",
+                        "FDA'Server",
+                        liveTimingHttpUrl,
+                        liveTimingWsUrl,
+                        liveTimingOrigin,
+                        null,
+                        null,
+                        null
+                ),
+                new ServerConfig(
+                        GTWC_SERVER_ID,
+                        "FDA GT WORLD CHALLENGE",
+                        "FDA GT World Challenge",
+                        gtwcHttpUrl,
+                        null,
+                        gtwcOrigin,
+                        gtwcJoinLink,
+                        gtwcApiBaseUrl,
+                        gtwcApiToken
+                )
+        );
+    }
+
+    private ServerConfig resolveServerConfig(String serverId) {
+        List<ServerConfig> configs = buildServerConfigs();
+        if (serverId == null || serverId.isBlank()) {
+            return configs.get(0);
+        }
+        String cleanId = serverId.trim().toLowerCase(Locale.ROOT);
+        return configs.stream()
+                .filter(c -> c.id().equalsIgnoreCase(cleanId))
+                .findFirst()
+                .orElse(configs.get(0));
+    }
+
+    @Override
+    public List<Map<String, Object>> getConfiguredServers() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (ServerConfig c : buildServerConfigs()) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", c.id());
+            item.put("name", c.name());
+            item.put("label", c.label());
+            item.put("externalUrl", c.origin());
+            if (c.joinLink() != null && !c.joinLink().isBlank()) {
+                item.put("joinLink", c.joinLink());
+            }
+            item.put("hasGeneralApi", c.apiBaseUrl() != null && !c.apiBaseUrl().isBlank());
+            list.add(item);
+        }
+        return list;
+    }
+
     @Override
     public JsonNode getLiveTimingSnapshot() {
+        return getLiveTimingSnapshot(DEFAULT_SERVER_ID);
+    }
+
+    @Override
+    public JsonNode getLiveTimingSnapshot(String serverId) {
+        ServerConfig server = resolveServerConfig(serverId);
         long now = System.currentTimeMillis();
-        if (cachedSnapshot != null && (now - lastFetchTime) < CACHE_TTL_MS) {
-            return cachedSnapshot;
+        CachedEntry cached = cacheByServer.get(server.id());
+        if (cached != null && (now - cached.fetchedAt()) < CACHE_TTL_MS) {
+            return cached.snapshot();
         }
 
-        synchronized (this) {
+        Object lock = locksByServer.computeIfAbsent(server.id(), k -> new Object());
+        synchronized (lock) {
             now = System.currentTimeMillis();
-            if (cachedSnapshot != null && (now - lastFetchTime) < CACHE_TTL_MS) {
-                return cachedSnapshot;
+            cached = cacheByServer.get(server.id());
+            if (cached != null && (now - cached.fetchedAt()) < CACHE_TTL_MS) {
+                return cached.snapshot();
             }
 
             try {
-                JsonNode freshSnapshot = fetchSnapshotFromAssettoHosting();
+                JsonNode freshSnapshot = fetchSnapshotFromAssettoHosting(server);
                 if (freshSnapshot != null) {
-                    this.cachedSnapshot = freshSnapshot;
-                    this.lastFetchTime = System.currentTimeMillis();
+                    cacheByServer.put(server.id(), new CachedEntry(freshSnapshot, System.currentTimeMillis()));
                     return freshSnapshot;
                 }
             } catch (Exception e) {
-                log.warn("Error consultando telemetria en vivo de AssettoHosting: {}", e.getMessage());
+                log.warn("Error consultando telemetria en vivo de AssettoHosting [{}]: {}", server.id(), e.getMessage());
             }
 
-            if (this.cachedSnapshot != null) {
-                return this.cachedSnapshot;
+            if (cached != null) {
+                return cached.snapshot();
             }
 
             ObjectNode fallback = objectMapper.createObjectNode();
+            fallback.put("serverId", server.id());
+            fallback.put("externalUrl", server.origin());
             fallback.put("status", "disconnected");
-            fallback.put("message", "No fue posible conectar con el servidor de telemetria");
+            fallback.put("message", "No fue posible conectar con el servidor de telemetria " + server.name());
             return fallback;
         }
     }
 
-    private JsonNode fetchSnapshotFromAssettoHosting() {
-        // 1. Intentar endpoint HTTP /public/live.json de AssettoHosting
-        JsonNode httpSnapshot = fetchHttpSnapshot();
-        if (httpSnapshot != null) {
-            return httpSnapshot;
+    private JsonNode fetchSnapshotFromAssettoHosting(ServerConfig server) {
+        // 1. Si el servidor tiene General API v1 con token Bearer configurado, usar /api/v1/server + /api/v1/players
+        if (server.apiBaseUrl() != null && !server.apiBaseUrl().isBlank()
+                && server.apiToken() != null && !server.apiToken().isBlank()) {
+            JsonNode apiSnapshot = fetchGeneralApiSnapshot(server);
+            if (apiSnapshot != null) {
+                return apiSnapshot;
+            }
         }
 
-        // 2. Fallback a WebSocket si HTTP no responde
-        try {
-            return fetchWsSnapshot();
-        } catch (Exception e) {
-            log.debug("WebSocket fallback de telemetria fallo: {}", e.getMessage());
+        // 2. Endpoint HTTP /public/live.json de AssettoHosting (público sin autenticación)
+        if (server.httpUrl() != null && !server.httpUrl().isBlank()) {
+            JsonNode httpSnapshot = fetchHttpSnapshot(server);
+            if (httpSnapshot != null) {
+                return httpSnapshot;
+            }
+        }
+
+        // 3. Fallback a WebSocket si está configurado
+        if (server.wsUrl() != null && !server.wsUrl().isBlank()) {
+            try {
+                JsonNode wsSnapshot = fetchWsSnapshot(server);
+                if (wsSnapshot != null && wsSnapshot.isObject()) {
+                    ((ObjectNode) wsSnapshot).put("serverId", server.id());
+                    ((ObjectNode) wsSnapshot).put("externalUrl", server.origin());
+                }
+                return wsSnapshot;
+            } catch (Exception e) {
+                log.debug("WebSocket fallback de telemetria [{}] fallo: {}", server.id(), e.getMessage());
+            }
         }
 
         return null;
     }
 
-    private JsonNode fetchHttpSnapshot() {
+    /**
+     * Consulta la General API v1 de AssettoHosting (/api/v1/server y /api/v1/players) usando Bearer token.
+     */
+    private JsonNode fetchGeneralApiSnapshot(ServerConfig server) {
+        try {
+            String base = server.apiBaseUrl().endsWith("/")
+                    ? server.apiBaseUrl().substring(0, server.apiBaseUrl().length() - 1)
+                    : server.apiBaseUrl();
+
+            HttpRequest serverReq = HttpRequest.newBuilder()
+                    .uri(URI.create(base + "/server"))
+                    .timeout(Duration.ofSeconds(3))
+                    .header("Authorization", "Bearer " + server.apiToken().trim())
+                    .header("User-Agent", "VirtualPaddock/2.0")
+                    .header("Accept", "application/json")
+                    .GET()
+                    .build();
+
+            HttpResponse<String> serverRes = httpClient.send(serverReq, HttpResponse.BodyHandlers.ofString());
+            if (serverRes.statusCode() != 200 || serverRes.body() == null || serverRes.body().isBlank()) {
+                return null;
+            }
+            JsonNode serverJson = objectMapper.readTree(serverRes.body());
+
+            JsonNode playersJson = objectMapper.createArrayNode();
+            try {
+                HttpRequest playersReq = HttpRequest.newBuilder()
+                        .uri(URI.create(base + "/players"))
+                        .timeout(Duration.ofSeconds(3))
+                        .header("Authorization", "Bearer " + server.apiToken().trim())
+                        .header("User-Agent", "VirtualPaddock/2.0")
+                        .header("Accept", "application/json")
+                        .GET()
+                        .build();
+                HttpResponse<String> playersRes = httpClient.send(playersReq, HttpResponse.BodyHandlers.ofString());
+                if (playersRes.statusCode() == 200 && playersRes.body() != null && !playersRes.body().isBlank()) {
+                    playersJson = objectMapper.readTree(playersRes.body());
+                }
+            } catch (Exception ex) {
+                log.debug("Error leyendo /api/v1/players [{}]: {}", server.id(), ex.getMessage());
+            }
+
+            return transformGeneralApiV1(serverJson, playersJson, server);
+        } catch (Exception e) {
+            log.warn("Error consultando General API v1 [{}]: {}", server.id(), e.getMessage());
+            return null;
+        }
+    }
+
+    private JsonNode transformGeneralApiV1(JsonNode serverJson, JsonNode playersJson, ServerConfig server) {
+        ObjectNode root = objectMapper.createObjectNode();
+        root.put("serverId", server.id());
+        root.put("externalUrl", server.origin());
+        root.put("running", serverJson.path("running").asBoolean(true));
+        root.put("online", serverJson.path("online").asBoolean(true));
+
+        String serverName = serverJson.path("name").asText(server.name());
+        String joinLink = serverJson.path("joinLink").asText(server.joinLink() != null ? server.joinLink() : "");
+        JsonNode sessionNode = serverJson.path("session");
+        JsonNode trackNode = serverJson.has("track") && serverJson.get("track").isObject()
+                ? serverJson.get("track")
+                : sessionNode.path("track");
+
+        ObjectNode sessionInfo = objectMapper.createObjectNode();
+        sessionInfo.put("ServerName", serverName);
+        String sName = sessionNode.path("name").asText("Practice");
+        String sType = sessionNode.path("type").asText(sName);
+        sessionInfo.put("Name", sName);
+        sessionInfo.put("Track", trackNode.path("id").asText(""));
+        sessionInfo.put("TrackConfig", trackNode.path("layout").asText(""));
+
+        int typeCode = 1;
+        if (sType.equalsIgnoreCase("Qualifying") || sType.equalsIgnoreCase("Qualify")) {
+            typeCode = 2;
+        } else if (sType.equalsIgnoreCase("Race")) {
+            typeCode = 3;
+        }
+        sessionInfo.put("Type", typeCode);
+        sessionInfo.put("Time", sessionNode.path("timeLeftSeconds").asLong(0L));
+        sessionInfo.put("Laps", sessionNode.path("laps").asInt(0));
+        sessionInfo.put("AmbientTemp", sessionNode.path("ambientC").asDouble(25.0));
+        sessionInfo.put("RoadTemp", sessionNode.path("roadC").asDouble(35.0));
+        sessionInfo.put("WeatherGraphics", sessionNode.path("weather").path("name").asText(""));
+        sessionInfo.put("Clients", serverJson.path("players").asInt(sessionNode.path("players").asInt(0)));
+        sessionInfo.put("Slots", serverJson.path("slots").asInt(sessionNode.path("slots").asInt(0)));
+        if (!joinLink.isBlank()) {
+            sessionInfo.put("JoinLink", joinLink);
+        }
+        root.set("SessionInfo", sessionInfo);
+
+        ObjectNode trackInfo = objectMapper.createObjectNode();
+        trackInfo.put("name", trackNode.path("name").asText(trackNode.path("id").asText("Circuito Oficial")));
+        root.set("TrackInfo", trackInfo);
+
+        ObjectNode connectedDrivers = objectMapper.createObjectNode();
+        ObjectNode connectedDriversMap = objectMapper.createObjectNode();
+        ArrayNode connectedGuidsOrder = objectMapper.createArrayNode();
+
+        if (playersJson != null && playersJson.isArray()) {
+            int posIdx = 1;
+            long leaderBestMs = Long.MAX_VALUE;
+            for (JsonNode p : playersJson) {
+                long bestMs = p.path("bestLapMs").asLong(0L);
+                if (bestMs > 0 && bestMs < leaderBestMs) {
+                    leaderBestMs = bestMs;
+                }
+            }
+
+            for (JsonNode p : playersJson) {
+                if (p == null || !p.isObject()) continue;
+                String name = p.path("name").asText("Piloto");
+                String guid = p.path("steamId").asText(p.path("carId").asText("PILOT_" + posIdx));
+                String carModel = p.path("car").asText("");
+                String carName = p.path("carName").asText(carModel.isBlank() ? "Vehículo Oficial" : carModel);
+
+                long bestMs = p.path("bestLapMs").asLong(0L);
+                long lastMs = p.path("lastLapMs").asLong(0L);
+
+                ObjectNode dNode = objectMapper.createObjectNode();
+                dNode.put("Position", p.path("position").asInt(posIdx));
+                if (bestMs > 0 && leaderBestMs < Long.MAX_VALUE && bestMs > leaderBestMs) {
+                    dNode.put("Split", String.format(Locale.US, "+%.3f", (bestMs - leaderBestMs) / 1000.0));
+                } else {
+                    dNode.put("Split", "--");
+                }
+
+                ObjectNode carInfo = objectMapper.createObjectNode();
+                carInfo.put("DriverName", name);
+                carInfo.put("DriverGUID", guid);
+                carInfo.put("CarModel", carModel);
+                carInfo.put("CarName", carName);
+                dNode.set("CarInfo", carInfo);
+
+                ObjectNode cars = objectMapper.createObjectNode();
+                ObjectNode carData = objectMapper.createObjectNode();
+                carData.put("CarName", carName);
+                carData.put("BestLap", bestMs > 0 ? bestMs * 1_000_000L : 0L);
+                carData.put("LastLap", lastMs > 0 ? lastMs * 1_000_000L : 0L);
+                carData.put("NumLaps", p.path("laps").asInt(0));
+                carData.put("TopSpeedBestLap", p.path("speedKmh").asDouble(0.0));
+
+                if (!carModel.isBlank()) {
+                    cars.set(carModel, carData);
+                }
+                cars.set("default", carData);
+                dNode.set("Cars", cars);
+
+                connectedDriversMap.set(guid, dNode);
+                connectedGuidsOrder.add(guid);
+                posIdx++;
+            }
+        }
+
+        connectedDrivers.set("Drivers", connectedDriversMap);
+        connectedDrivers.set("GUIDsInPositionalOrder", connectedGuidsOrder);
+        root.set("ConnectedDrivers", connectedDrivers);
+
+        ObjectNode disconnectedDrivers = objectMapper.createObjectNode();
+        disconnectedDrivers.set("Drivers", objectMapper.createObjectNode());
+        disconnectedDrivers.set("GUIDsInPositionalOrder", objectMapper.createArrayNode());
+        root.set("DisconnectedDrivers", disconnectedDrivers);
+
+        return root;
+    }
+
+    private JsonNode fetchHttpSnapshot(ServerConfig server) {
         try {
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(liveTimingHttpUrl))
+                    .uri(URI.create(server.httpUrl()))
                     .timeout(Duration.ofSeconds(3))
                     .header("User-Agent", "VirtualPaddock/2.0")
                     .header("Accept", "application/json")
@@ -110,30 +394,38 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200 && response.body() != null && !response.body().isBlank()) {
                 JsonNode raw = objectMapper.readTree(response.body());
-                return transformPublicLiveJson(raw);
+                return transformPublicLiveJson(raw, server);
             }
         } catch (Exception e) {
-            log.warn("Error consultando endpoint HTTP de telemetria ({}): {}", liveTimingHttpUrl, e.getMessage());
+            log.warn("Error consultando endpoint HTTP de telemetria [{}] ({}): {}", server.id(), server.httpUrl(), e.getMessage());
         }
         return null;
     }
 
-    private JsonNode transformPublicLiveJson(JsonNode raw) {
+    private JsonNode transformPublicLiveJson(JsonNode raw, ServerConfig server) {
         if (raw == null || !raw.isObject()) {
             return raw;
         }
 
         ObjectNode root = raw.deepCopy();
+        root.put("serverId", server.id());
+        root.put("externalUrl", server.origin());
 
         // 1. Construir SessionInfo compatible con LiveTimingMessage
         ObjectNode sessionInfo = objectMapper.createObjectNode();
-        sessionInfo.put("ServerName", "fda'server");
+        String resolvedServerName = raw.has("serverName") && !raw.get("serverName").asText("").isBlank()
+                ? raw.get("serverName").asText()
+                : server.name();
+        sessionInfo.put("ServerName", resolvedServerName);
+        if (server.joinLink() != null && !server.joinLink().isBlank()) {
+            sessionInfo.put("JoinLink", server.joinLink());
+        }
 
         JsonNode sessionNode = raw.get("session");
         if (sessionNode != null && sessionNode.isObject()) {
             String sName = sessionNode.has("name") ? sessionNode.get("name").asText("Practice") : "Practice";
             String sType = sessionNode.has("type") ? sessionNode.get("type").asText("Practice") : sName;
-            String track = sessionNode.has("track") ? sessionNode.get("track").asText("spa") : "spa";
+            String track = sessionNode.has("track") ? sessionNode.get("track").asText("") : "";
 
             sessionInfo.put("Name", sName);
             sessionInfo.put("Track", track);
@@ -153,9 +445,15 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
             sessionInfo.put("AmbientTemp", sessionNode.has("ambient") ? sessionNode.get("ambient").asDouble(25.0) : 25.0);
             sessionInfo.put("RoadTemp", sessionNode.has("road") ? sessionNode.get("road").asDouble(37.0) : 37.0);
             sessionInfo.put("WeatherGraphics", sessionNode.has("weatherName") ? sessionNode.get("weatherName").asText("") : "");
+            if (sessionNode.has("clients")) {
+                sessionInfo.put("Clients", sessionNode.get("clients").asInt(0));
+            }
+            if (sessionNode.has("slots")) {
+                sessionInfo.put("Slots", sessionNode.get("slots").asInt(0));
+            }
         } else {
             sessionInfo.put("Name", "Practice");
-            sessionInfo.put("Track", "spa");
+            sessionInfo.put("Track", "");
             sessionInfo.put("Type", 1);
             sessionInfo.put("Time", 0);
             sessionInfo.put("Laps", 0);
@@ -164,12 +462,21 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
         }
         root.set("SessionInfo", sessionInfo);
 
-        // 2. Construir TrackInfo
+        // 2. Construir TrackInfo (soportando trackName tanto en raíz como dentro de session)
         ObjectNode trackInfo = objectMapper.createObjectNode();
-        String trackName = raw.has("trackName") ? raw.get("trackName").asText("Spa") : "Spa";
+        String trackName = "";
+        if (raw.has("trackName") && !raw.get("trackName").asText("").isBlank()) {
+            trackName = raw.get("trackName").asText();
+        } else if (sessionNode != null && sessionNode.has("trackName") && !sessionNode.get("trackName").asText("").isBlank()) {
+            trackName = sessionNode.get("trackName").asText();
+        } else if (sessionNode != null && sessionNode.has("track") && !sessionNode.get("track").asText("").isBlank()) {
+            trackName = sessionNode.get("track").asText();
+        } else {
+            trackName = "Circuito Oficial";
+        }
         trackInfo.put("name", trackName);
-        if (raw.has("trackLength")) {
-            trackInfo.put("length", raw.get("trackLength").asText("7004"));
+        if (raw.has("trackLength") && !raw.get("trackLength").isNull()) {
+            trackInfo.put("length", raw.get("trackLength").asText(""));
         }
         root.set("TrackInfo", trackInfo);
 
@@ -184,15 +491,14 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
 
         JsonNode playersNode = raw.get("players");
         if (playersNode != null && playersNode.isArray()) {
-            java.util.List<ObjectNode> connectedList = new java.util.ArrayList<>();
-            java.util.Map<String, ObjectNode> disconnectedMap = new java.util.LinkedHashMap<>();
+            List<ObjectNode> connectedList = new ArrayList<>();
+            Map<String, ObjectNode> disconnectedMap = new LinkedHashMap<>();
 
             for (JsonNode p : playersNode) {
                 if (p == null || !p.isObject()) continue;
                 String name = p.has("name") ? p.get("name").asText("Piloto") : "Piloto";
                 String guid = p.has("guid") ? p.get("guid").asText(name) : (p.has("id") ? p.get("id").asText(name) : name);
 
-                // Extracción de modelo de vehículo (AssettoHosting usa "model", otros usan "carModel" o "car")
                 String carModel = "";
                 if (p.has("model") && !p.get("model").asText().isBlank()) {
                     carModel = p.get("model").asText().trim();
@@ -202,7 +508,6 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
                     carModel = p.get("car").asText().trim();
                 }
 
-                // Extracción de nombre legible de vehículo (AssettoHosting usa "modelName", otros "carName")
                 String carName = "";
                 if (p.has("modelName") && !p.get("modelName").asText().isBlank()) {
                     carName = p.get("modelName").asText().trim();
@@ -215,7 +520,6 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
                     carName = carModel.isBlank() ? "Vehículo Oficial" : carModel;
                 }
 
-                // Detección de piloto desconectado / stint histórico
                 boolean isDisconnected = false;
                 if (p.has("status") && "gone".equalsIgnoreCase(p.get("status").asText())) {
                     isDisconnected = true;
@@ -258,7 +562,7 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
                     dNode.put("Position", p.has("pos") ? p.get("pos").asInt(connectedList.size() + 1) : (connectedList.size() + 1));
                     connectedList.add(dNode);
                 } else {
-                    String cleanKey = name.trim().toLowerCase();
+                    String cleanKey = name.trim().toLowerCase(Locale.ROOT);
                     if (!disconnectedMap.containsKey(cleanKey)) {
                         disconnectedMap.put(cleanKey, dNode);
                     } else {
@@ -280,7 +584,6 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
                 }
             }
 
-            // 1. Llenar ConnectedDrivers
             int connPos = 1;
             for (ObjectNode node : connectedList) {
                 String guid = node.path("CarInfo").path("DriverGUID").asText("PILOT_" + connPos);
@@ -290,8 +593,7 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
                 connPos++;
             }
 
-            // 2. Ordenar y llenar DisconnectedDrivers por mejor vuelta
-            java.util.List<ObjectNode> discList = new java.util.ArrayList<>(disconnectedMap.values());
+            List<ObjectNode> discList = new ArrayList<>(disconnectedMap.values());
             discList.sort((a, b) -> {
                 long lapA = a.path("Cars").path("default").path("BestLap").asLong(0L);
                 long lapB = b.path("Cars").path("default").path("BestLap").asLong(0L);
@@ -313,7 +615,7 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
                     node.put("Split", "--");
                 } else {
                     double gapSec = (bestLap - leaderLapNs) / 1_000_000_000.0;
-                    node.put("Split", String.format(java.util.Locale.US, "+%.3f", gapSec));
+                    node.put("Split", String.format(Locale.US, "+%.3f", gapSec));
                 }
 
                 disconnectedDriversMap.set(guid, node);
@@ -350,7 +652,7 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
         return 0L;
     }
 
-    private JsonNode fetchWsSnapshot() throws Exception {
+    private JsonNode fetchWsSnapshot(ServerConfig server) throws Exception {
         CompletableFuture<String> payloadFuture = new CompletableFuture<>();
         StringBuilder buffer = new StringBuilder();
 
@@ -381,9 +683,9 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
         };
 
         httpClient.newWebSocketBuilder()
-                .header("Origin", liveTimingOrigin)
+                .header("Origin", server.origin())
                 .connectTimeout(Duration.ofSeconds(3))
-                .buildAsync(URI.create(liveTimingWsUrl), listener)
+                .buildAsync(URI.create(server.wsUrl()), listener)
                 .join();
 
         String rawJson = payloadFuture.get(4, TimeUnit.SECONDS);
