@@ -34,6 +34,7 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
             String httpUrl,
             String wsUrl,
             String origin,
+            String externalUrl,
             String joinLink,
             String apiBaseUrl,
             String apiToken
@@ -44,17 +45,23 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final HttpClient httpClient;
 
-    @Value("${application.live-timing.gtwc-http-url:https://usa6.assettohosting.com:50007/public/live.json}")
-    private String gtwcHttpUrl = "https://usa6.assettohosting.com:50007/public/live.json";
+    @Value("${application.live-timing.gtwc-ws-url:wss://usa6.assettohosting.com:50007/api/race-control}")
+    private String gtwcWsUrl = "wss://usa6.assettohosting.com:50007/api/race-control";
+
+    @Value("${application.live-timing.gtwc-http-url:https://usa6.assettohosting.com:50007/api/live-timings/leaderboard.json}")
+    private String gtwcHttpUrl = "https://usa6.assettohosting.com:50007/api/live-timings/leaderboard.json";
 
     @Value("${application.live-timing.gtwc-origin:https://usa6.assettohosting.com:50007}")
     private String gtwcOrigin = "https://usa6.assettohosting.com:50007";
 
+    @Value("${application.live-timing.gtwc-external-url:https://usa6.assettohosting.com:50007/live-timing}")
+    private String gtwcExternalUrl = "https://usa6.assettohosting.com:50007/live-timing";
+
     @Value("${application.live-timing.gtwc-join-link:https://acstuff.ru/s/q:race/online/join?ip=15.204.142.9&httpPort=28007}")
     private String gtwcJoinLink = "https://acstuff.ru/s/q:race/online/join?ip=15.204.142.9&httpPort=28007";
 
-    @Value("${application.live-timing.gtwc-api-base-url:https://usa6.assettohosting.com:50007/api/v1}")
-    private String gtwcApiBaseUrl = "https://usa6.assettohosting.com:50007/api/v1";
+    @Value("${application.live-timing.gtwc-api-base-url:}")
+    private String gtwcApiBaseUrl = "";
 
     @Value("${application.live-timing.gtwc-api-token:}")
     private String gtwcApiToken = "";
@@ -76,8 +83,9 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
                         "FDA GT WORLD CHALLENGE",
                         "FDA GT World Challenge",
                         gtwcHttpUrl,
-                        null,
+                        gtwcWsUrl,
                         gtwcOrigin,
+                        gtwcExternalUrl,
                         gtwcJoinLink,
                         gtwcApiBaseUrl,
                         gtwcApiToken
@@ -105,7 +113,7 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
             item.put("id", c.id());
             item.put("name", c.name());
             item.put("label", c.label());
-            item.put("externalUrl", c.origin());
+            item.put("externalUrl", c.externalUrl() != null && !c.externalUrl().isBlank() ? c.externalUrl() : c.origin());
             if (c.joinLink() != null && !c.joinLink().isBlank()) {
                 item.put("joinLink", c.joinLink());
             }
@@ -153,7 +161,7 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
 
             ObjectNode fallback = objectMapper.createObjectNode();
             fallback.put("serverId", server.id());
-            fallback.put("externalUrl", server.origin());
+            fallback.put("externalUrl", server.externalUrl() != null && !server.externalUrl().isBlank() ? server.externalUrl() : server.origin());
             fallback.put("status", "disconnected");
             fallback.put("message", "No fue posible conectar con el servidor de telemetria " + server.name());
             return fallback;
@@ -170,7 +178,19 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
             }
         }
 
-        // 2. Endpoint HTTP /public/live.json de AssettoHosting (público sin autenticación)
+        // 2. WebSocket nativo de ACSM v2.5+ (/api/race-control) — incluye TrackInfo completo, SessionInfo y Drivers
+        if (server.wsUrl() != null && !server.wsUrl().isBlank()) {
+            try {
+                JsonNode wsSnapshot = fetchWsSnapshot(server);
+                if (wsSnapshot != null && wsSnapshot.isObject()) {
+                    return normalizeAcsmSnapshot((ObjectNode) wsSnapshot, server);
+                }
+            } catch (Exception e) {
+                log.debug("WebSocket de telemetria [{}] fallo, usando fallback HTTP: {}", server.id(), e.getMessage());
+            }
+        }
+
+        // 3. Fallback HTTP JSON (/api/live-timings/leaderboard.json de ACSM o /public/live.json legacy)
         if (server.httpUrl() != null && !server.httpUrl().isBlank()) {
             JsonNode httpSnapshot = fetchHttpSnapshot(server);
             if (httpSnapshot != null) {
@@ -178,21 +198,30 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
             }
         }
 
-        // 3. Fallback a WebSocket si está configurado
-        if (server.wsUrl() != null && !server.wsUrl().isBlank()) {
-            try {
-                JsonNode wsSnapshot = fetchWsSnapshot(server);
-                if (wsSnapshot != null && wsSnapshot.isObject()) {
-                    ((ObjectNode) wsSnapshot).put("serverId", server.id());
-                    ((ObjectNode) wsSnapshot).put("externalUrl", server.origin());
-                }
-                return wsSnapshot;
-            } catch (Exception e) {
-                log.debug("WebSocket fallback de telemetria [{}] fallo: {}", server.id(), e.getMessage());
+        return null;
+    }
+
+    private ObjectNode normalizeAcsmSnapshot(ObjectNode wsSnapshot, ServerConfig server) {
+        ObjectNode root = wsSnapshot.deepCopy();
+        String extUrl = server.externalUrl() != null && !server.externalUrl().isBlank()
+                ? server.externalUrl()
+                : server.origin();
+        root.put("serverId", server.id());
+        root.put("externalUrl", extUrl);
+
+        JsonNode sessionNode = root.get("SessionInfo");
+        if (sessionNode != null && sessionNode.isObject()) {
+            ObjectNode sessionObj = (ObjectNode) sessionNode;
+            String rawName = sessionObj.path("ServerName").asText("").trim();
+            if (rawName.isBlank() || "AssettoHosting.com".equalsIgnoreCase(rawName)) {
+                sessionObj.put("ServerName", server.name());
+            }
+            if ((!sessionObj.has("JoinLink") || sessionObj.path("JoinLink").asText("").isBlank())
+                    && server.joinLink() != null && !server.joinLink().isBlank()) {
+                sessionObj.put("JoinLink", server.joinLink());
             }
         }
-
-        return null;
+        return root;
     }
 
     /**
@@ -386,9 +415,66 @@ public class LiveTimingServiceImpl implements ILiveTimingService {
             return raw;
         }
 
+        String extUrl = server.externalUrl() != null && !server.externalUrl().isBlank()
+                ? server.externalUrl()
+                : server.origin();
+
+        // Formato ACSM v2.5+ (/api/live-timings/leaderboard.json): campos de sesión en raíz + ConnectedDrivers/DisconnectedDrivers nativos
+        if (raw.has("ServerName") && raw.has("Track") && !raw.has("session")) {
+            ObjectNode root = objectMapper.createObjectNode();
+            root.put("serverId", server.id());
+            root.put("externalUrl", extUrl);
+
+            ObjectNode sessionInfo = objectMapper.createObjectNode();
+            String rawServerName = raw.path("ServerName").asText("").trim();
+            sessionInfo.put("ServerName", (rawServerName.isBlank() || "AssettoHosting.com".equalsIgnoreCase(rawServerName))
+                    ? server.name()
+                    : rawServerName);
+            sessionInfo.put("Track", raw.path("Track").asText(""));
+            sessionInfo.put("TrackConfig", raw.path("TrackConfig").asText(""));
+            sessionInfo.put("Name", raw.path("Name").asText("Practice"));
+            sessionInfo.put("Type", raw.path("Type").asInt(1));
+            sessionInfo.put("Time", raw.path("Time").asLong(0L));
+            sessionInfo.put("Laps", raw.path("Laps").asInt(0));
+            sessionInfo.put("AmbientTemp", raw.path("AmbientTemp").asDouble(25.0));
+            sessionInfo.put("RoadTemp", raw.path("RoadTemp").asDouble(35.0));
+            sessionInfo.put("WeatherGraphics", raw.path("WeatherGraphics").asText(""));
+            if (server.joinLink() != null && !server.joinLink().isBlank()) {
+                sessionInfo.put("JoinLink", server.joinLink());
+            }
+            root.set("SessionInfo", sessionInfo);
+
+            ObjectNode trackInfo = objectMapper.createObjectNode();
+            String trackSlug = raw.path("Track").asText("");
+            trackInfo.put("name", trackSlug.isBlank() ? "Circuito Oficial" : trackSlug.replace('_', ' '));
+            root.set("TrackInfo", trackInfo);
+
+            JsonNode conn = raw.get("ConnectedDrivers");
+            if (conn != null && conn.isObject()) {
+                root.set("ConnectedDrivers", conn.deepCopy());
+            } else {
+                ObjectNode emptyConn = objectMapper.createObjectNode();
+                emptyConn.set("Drivers", objectMapper.createObjectNode());
+                emptyConn.set("GUIDsInPositionalOrder", objectMapper.createArrayNode());
+                root.set("ConnectedDrivers", emptyConn);
+            }
+
+            JsonNode disc = raw.get("DisconnectedDrivers");
+            if (disc != null && disc.isObject()) {
+                root.set("DisconnectedDrivers", disc.deepCopy());
+            } else {
+                ObjectNode emptyDisc = objectMapper.createObjectNode();
+                emptyDisc.set("Drivers", objectMapper.createObjectNode());
+                emptyDisc.set("GUIDsInPositionalOrder", objectMapper.createArrayNode());
+                root.set("DisconnectedDrivers", emptyDisc);
+            }
+
+            return root;
+        }
+
         ObjectNode root = raw.deepCopy();
         root.put("serverId", server.id());
-        root.put("externalUrl", server.origin());
+        root.put("externalUrl", extUrl);
 
         // 1. Construir SessionInfo compatible con LiveTimingMessage
         ObjectNode sessionInfo = objectMapper.createObjectNode();
